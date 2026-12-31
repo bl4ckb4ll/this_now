@@ -204,7 +204,7 @@ static void write_record(int directory, const char *name, FILE *previous,
 }
 
 static bool subscription(int directory, const char *phone,
-                         const char *event, const char *action, bool simulation)
+                         const char *event, const char *action, bool simulation, char *generation)
 {
     char name[24];
     snprintf(name, sizeof(name), "%s-%s", simulation ? "sim" : "sms", phone);
@@ -220,6 +220,11 @@ static bool subscription(int directory, const char *phone,
             if (!time_stamp || !event_id || !cursor ||
                 (strcmp(cursor, "START\n") != 0 && strcmp(cursor, "STOP\n") != 0))
                 fail("invalid subscription record");
+            if (generation) {
+                if (!(simulation ? identifier(event_id) : sid(event_id, "SM")))
+                    fail("invalid subscription generation");
+                memcpy(generation, event_id, strlen(event_id) + 1);
+            }
             active ← strcmp(cursor, "START\n") == 0;
             if (event && strcmp(event, event_id) == 0)
                 seen ← true;
@@ -339,7 +344,7 @@ static const char *record_webhook(struct form_field *fields, size_t count,
     else if (strcmp(provider, "START") == 0)
         action ← "START";
     if (action)
-        subscription(open_state(), phone, event, action, false);
+        subscription(open_state(), phone, event, action, false, NULL);
     return "200 OK";
 }
 
@@ -399,11 +404,12 @@ static void preview(bool simulation, const char *occasion, const char *phone,
     if (!identifier(occasion) || !phone_number(phone) ||
         simulated_phone(phone) != simulation)
         fail("invalid occasion ID or recipient for this mode");
-    if (!subscription(open_state(), phone, NULL, NULL, simulation))
+    char generation[65] ← {0};
+    if (!subscription(open_state(), phone, NULL, NULL, simulation, generation))
         fail("recipient is not subscribed");
     char message[MESSAGE_SIZE];
     render(poem, message);
-    if (printf("%s\n%s\n%s\n", occasion, phone, message) < 0 || fflush(stdout) != 0)
+    if (printf("%s\n%s\nconsent=%s\n%s\n", occasion, phone, generation, message) < 0 || fflush(stdout) != 0)
         fail("could not write SMS preview");
 }
 
@@ -459,7 +465,7 @@ static void send_approved(bool simulation, const char *path, const char *approva
     FILE *file ← fopen(path, "rb");
     if (!file)
         fail("could not open the approved SMS preview");
-    char preview_bytes[MESSAGE_SIZE + 96];
+    char preview_bytes[MESSAGE_SIZE + 176];
     size_t size ← read_file(file, preview_bytes, sizeof(preview_bytes));
     fclose(file);
     unsigned char digest[SHA256_DIGEST_LENGTH];
@@ -474,7 +480,9 @@ static void send_approved(bool simulation, const char *path, const char *approva
     char *body ← preview_bytes;
     char *occasion ← strsep(&body, "\n");
     char *phone ← strsep(&body, "\n");
-    if (!identifier(occasion) || !phone || !phone_number(phone) ||
+    char *approved_generation ← strsep(&body, "\n");
+    if (!approved_generation || strncmp(approved_generation, "consent=", 8) != 0 ||
+        !identifier(occasion) || !phone || !phone_number(phone) ||
         simulated_phone(phone) != simulation || !body || !*body ||
         strlen(body) >= MESSAGE_SIZE || body[strlen(body) - 1] != '\n')
         fail("invalid approved SMS preview");
@@ -483,8 +491,20 @@ static void send_approved(bool simulation, const char *path, const char *approva
         fail("SMS message is empty");
 
     int directory ← open_state();
-    if (!subscription(directory, phone, NULL, NULL, simulation))
-        fail("recipient has no current subscription");
+    char generation[65] ← {0};
+    bool active ← subscription(directory, phone, NULL, NULL, simulation, generation);
+    if (!active || strcmp(approved_generation + 8, generation) != 0) {
+        /* Refuse the preview, without consuming a new subscription's occasion.
+           Preserve the first decision even after a subsequent START. */
+        char refusal[80];
+        snprintf(refusal, sizeof(refusal), "refused-%s", approval);
+        if (faccessat(directory, refusal, F_OK, 0) != 0) {
+            if (errno != ENOENT)
+                fail("could not inspect previous refusal");
+            write_record(directory, refusal, NULL, active ? "generation-changed\n" : "withdrawn\n");
+        }
+        fail(active ? "subscription changed since preview" : "recipient has no current subscription");
+    }
     char record[96];
     snprintf(record, sizeof(record), "send-%s-%s-%s", simulation ? "sim" : "sms", occasion, phone);
     if (faccessat(directory, record, F_OK, 0) == 0 || errno != ENOENT)
@@ -530,7 +550,7 @@ int main(int argc, char **argv)
         if (!phone_number(argv[2]) || !simulated_phone(argv[2]) ||
             !identifier(argv[3]) || !action)
             fail("use a simulated number, event ID and START or STOP");
-        bool active ← subscription(open_state(), argv[2], argv[3], action, true);
+        bool active ← subscription(open_state(), argv[2], argv[3], action, true, NULL);
         puts(active ? "subscribed" : "unsubscribed");
     } else if (argc == 5 && strcmp(argv[1], "preview") == 0)
         preview(false, argv[2], argv[3], argv[4]);

@@ -119,7 +119,7 @@ test('simulation requires opt-in, exact approval and an unused occasion', (conte
     const delivered = run(['simulate-send', path, digest]);
     assert.equal(delivered.status, 0);
     assert.equal(delivered.stdout, 'SIMULATED ' + simulated + '\n' +
-        result.stdout.split('\n').slice(2).join('\n'));
+        result.stdout.split('\n').slice(3).join('\n'));
     assert.match(readFileSync(join(state, 'send-sim-november-' + simulated), 'utf8'),
         /\tsimulated\n$/);
     assert.match(run(['simulate-send', path, digest]).stderr, /already have a send record/);
@@ -185,4 +185,42 @@ test('concurrent consent updates preserve all events for a number', async (conte
     const recorded = readFileSync(record, 'utf8').trimEnd().split('\n')
         .map(line => line.split('\t')[1]);
     assert.deepEqual(recorded.sort(), events.sort());
+});
+
+test('withdrawal is durable and a later START cannot revive an old approval', (context) => {
+    const { run, active, preview, save, state } = setup(context);
+    active(simulated, 'first');
+    const [path, digest] = save(preview('autumn', simulated).stdout);
+    active(simulated, 'withdraw', 'STOP');
+    const reason = join(state, 'refused-' + digest);
+    const sent = join(state, 'send-sim-autumn-' + simulated);
+    for (let i = 0; i < 2; ++i) {
+        const denied = run(['simulate-send', path, digest]);
+        assert.equal(denied.status, 1);
+        assert.equal(denied.stdout, '');
+        assert.equal(readFileSync(reason, 'utf8'), 'withdrawn\n');
+        assert.equal(existsSync(sent), false);
+    }
+    active(simulated, 'renewed');
+    assert.match(run(['simulate-send', path, digest]).stderr, /subscription changed/);
+    assert.equal(readFileSync(reason, 'utf8'), 'withdrawn\n');
+    assert.equal(existsSync(sent), false);
+    const [fresh, approval] = save(preview('autumn', simulated).stdout);
+    assert.notEqual(approval, digest);
+    assert.equal(run(['simulate-send', fresh, approval]).status, 0);
+    active(simulated, 'withdraw-again', 'STOP');
+    assert.equal(run(['simulate-send', fresh, approval]).stdout, '');
+    assert.equal(readFileSync(sent, 'utf8'), approval + '\tsimulated\n');
+});
+
+test('a pending dispatch cannot be handed to the sender twice', (context) => {
+    const { run, active, preview, save, state } = setup(context);
+    active(simulated, 'opt-in');
+    const [path, digest] = save(preview('autumn', simulated).stdout);
+    const sent = join(state, 'send-sim-autumn-' + simulated);
+    writeFileSync(sent, digest + '\tpending\n');
+    const repeat = run(['simulate-send', path, digest]);
+    assert.equal(repeat.status, 1);
+    assert.equal(repeat.stdout, '');
+    assert.equal(readFileSync(sent, 'utf8'), digest + '\tpending\n');
 });

@@ -69,7 +69,12 @@ contact alongside the number. Configure the sender for the applicable
 destination and carrier requirements.
 
 Keep `THIS_NOW_LIVE_ENABLED` off by default. For an approved live send, save
-a preview with the recipient, occasion ID and body, then supply its SHA-256
+a preview containing the occasion ID, recipient, latest consent event ID
+and body. Only the body goes to the recipient. Generate a fresh preview
+after each new START, including after a STOP followed by START. Older
+previews without the consent line are invalid. The first refusal for a
+withdrawn or changed subscription is saved under `refused-<preview digest>`.
+Supply the SHA-256 of the entire saved preview
 to `send-approved`. The command checks consent again under the same lock
 used for inbound changes. A STOP already recorded locally suppresses the
 send. A message already submitted to the provider can still arrive. Each
